@@ -24,21 +24,35 @@ from shapely.prepared import prep
 UA = 'DroneApp-pipeline/1.0'
 GEOFABRIK = 'https://download.geofabrik.de'
 NE_URL = 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_0_countries.geojson'
-PAISES = ['LU', 'CY', 'CH', 'IE', 'PT', 'FI', 'ES', 'DE', 'FR']
-ULTRAMAR_FR = {'guadeloupe', 'guyane', 'martinique', 'mayotte', 'reunion'}
+GEOFABRIK_IDS = {
+    'ES': ['spain', 'canary-islands'], 'PT': ['portugal', 'azores'], 'FR': ['france'],
+    'DE': ['germany'], 'CH': ['switzerland'], 'LU': ['luxembourg'], 'FI': ['finland'],
+    'IE': ['ireland-and-northern-ireland'], 'CY': ['cyprus'], 'IT': ['italy'],
+    'AT': ['austria'], 'BE': ['belgium'], 'NL': ['netherlands'], 'GB': ['great-britain', 'ireland-and-northern-ireland'],
+    'DK': ['denmark'], 'SE': ['sweden'], 'NO': ['norway'], 'IS': ['iceland'], 'PL': ['poland'],
+    'CZ': ['czech-republic'], 'SK': ['slovakia'], 'HU': ['hungary'], 'SI': ['slovenia'],
+    'HR': ['croatia'], 'GR': ['greece'], 'RO': ['romania'], 'BG': ['bulgaria'], 'EE': ['estonia'],
+    'LV': ['latvia'], 'LT': ['lithuania'], 'MT': ['malta'], 'LI': ['liechtenstein'],
+    'AD': ['andorra'], 'MC': ['monaco'], 'AL': ['albania'], 'BA': ['bosnia-herzegovina'],
+    'ME': ['montenegro'], 'MK': ['macedonia'], 'RS': ['serbia'], 'XK': ['kosovo'],
+}
+PAISES = list(GEOFABRIK_IDS)
+EXCLUIR = {'guadeloupe', 'guyane', 'martinique', 'mayotte', 'reunion', 'svalbard-janmayen'}
 TESELA = 0.5
 
 TIPOS = ['mirador', 'cumbre', 'playa', 'cascada', 'lago', 'embalse', 'cabo',
-         'faro', 'castillo', 'duna', 'arco', 'glaciar', 'volcan']
+         'faro', 'castillo', 'duna', 'arco', 'glaciar', 'volcan',
+         'acantilado', 'garganta', 'puerto', 'ruinas']
 BASE = {'mirador': 30, 'cumbre': 28, 'playa': 22, 'cascada': 26, 'lago': 22,
         'embalse': 20, 'cabo': 28, 'faro': 22, 'castillo': 20, 'duna': 22,
-        'arco': 26, 'glaciar': 24, 'volcan': 28}
+        'arco': 26, 'glaciar': 24, 'volcan': 28, 'acantilado': 26, 'garganta': 24,
+        'puerto': 22, 'ruinas': 18}
 CON_AGUA = {'playa', 'cascada', 'lago', 'embalse', 'cabo', 'faro'}
-CON_GENTE = {'playa', 'castillo', 'cascada'}
-MONTANA = {'cumbre', 'glaciar', 'volcan'}
+CON_GENTE = {'playa', 'castillo', 'cascada', 'ruinas'}
+MONTANA = {'cumbre', 'glaciar', 'volcan', 'puerto', 'garganta'}
 CAMPOS = ['lat', 'lon', 'tipos', 'idoneidad', 'nombre', 'ele', 'relieve', 'flags',
           'confianza', 'componentes', 'edificios300m', 'aeroKm']
-COMPONENTES = ['base', 'relieve', 'dominancia', 'espacio', 'obstaculos', 'acceso', 'nombre']
+COMPONENTES = ['base', 'relieve', 'dominancia', 'espacio', 'obstaculos', 'acceso', 'nombre', 'notable']
 
 F_TENDIDO, F_CARRETERA, F_TREN, F_AERO, F_SENSIBLE, F_URBANO, F_AGUA, \
     F_GENTE, F_MONTANA, F_FRONTERA, F_SIN_ACCESO, F_POCO_MAPEADO = \
@@ -83,21 +97,13 @@ def extractos(pais, cache):
         idx = json.load(f)['features']
     por_id = {x['properties']['id']: x['properties'] for x in idx}
 
-    def hijos(padre, excluir=()):
-        return [p['urls']['pbf'] for p in por_id.values()
-                if p.get('parent') == padre and p['id'] not in excluir]
+    def expandir(i):
+        hijos = [k for k, v in por_id.items() if v.get('parent') == i and k not in EXCLUIR]
+        if not hijos:
+            return [por_id[i]['urls']['pbf']]
+        return [u for h in sorted(hijos) for u in expandir(h)]
 
-    lista = {
-        'ES': hijos('spain') + [por_id['canary-islands']['urls']['pbf']],
-        'DE': hijos('germany'),
-        'FR': hijos('france', ULTRAMAR_FR),
-        'PT': [por_id['portugal']['urls']['pbf'], por_id['azores']['urls']['pbf']],
-        'CH': [por_id['switzerland']['urls']['pbf']],
-        'LU': [por_id['luxembourg']['urls']['pbf']],
-        'FI': [por_id['finland']['urls']['pbf']],
-        'IE': [por_id['ireland-and-northern-ireland']['urls']['pbf']],
-        'CY': [por_id['cyprus']['urls']['pbf']],
-    }[pais]
+    lista = [u for i in GEOFABRIK_IDS[pais] for u in expandir(i)]
     if not lista:
         raise SystemExit(f'Sin extractos para {pais}')
     return lista
@@ -127,6 +133,14 @@ def tipo_de(tags):
         return 'arco'
     if t('natural') == 'glacier' and t('name'):
         return 'glaciar'
+    if t('natural') == 'cliff':
+        return 'acantilado'
+    if t('natural') == 'gorge' or t('natural') == 'canyon':
+        return 'garganta'
+    if t('name') and (t('mountain_pass') == 'yes' or t('natural') == 'saddle'):
+        return 'puerto'
+    if t('historic') == 'ruins' and t('name') and (t('wikidata') or t('wikipedia')):
+        return 'ruinas'
     agua = t('water')
     if t('name') and (agua in ('lake', 'reservoir') or
                       (t('natural') == 'water' and t('landuse') == 'reservoir')):
@@ -188,7 +202,8 @@ def _cand(tipo, tags, lat, lon):
         ele = float(ele.replace(',', '.').split()[0]) if ele else None
     except ValueError:
         ele = None
-    return {'tipo': tipo, 'nombre': nombre[:80], 'lat': lat, 'lon': lon, 'ele': ele}
+    notable = bool(tags.get('wikidata') or tags.get('wikipedia'))
+    return {'tipo': tipo, 'nombre': nombre[:80], 'lat': lat, 'lon': lon, 'ele': ele, 'notable': notable}
 
 
 def leer_extracto(ruta):
@@ -198,7 +213,7 @@ def leer_extracto(ruta):
     filtro = osmium.filter.KeyFilter(
         'tourism', 'natural', 'waterway', 'man_made', 'historic', 'water',
         'landuse', 'building', 'power', 'highway', 'railway', 'aeroway',
-        'military', 'amenity')
+        'military', 'amenity', 'mountain_pass')
     fp = (osmium.FileProcessor(ruta, osmium.osm.NODE | osmium.osm.WAY)
           .with_locations('flex_mem')
           .with_filter(filtro))
@@ -256,6 +271,13 @@ def leer_extracto(ruta):
             if diag < 200:
                 continue
             la, lo = min(coords, key=lambda c: (c[0] - la) ** 2 + (c[1] - lo) ** 2)
+        elif tipo == 'acantilado':
+            largo = sum(math.hypot((b[0] - a[0]) * 111320,
+                                   (b[1] - a[1]) * 111320 * math.cos(math.radians(a[0])))
+                        for a, b in zip(coords, coords[1:]))
+            if largo < 300:
+                continue
+            la, lo = coords[len(coords) // 2]
         candidatos.append(_cand(tipo, tags, la, lo))
     return rej, candidatos, aeros
 
@@ -368,7 +390,8 @@ def puntuar(c, rej, aeros_idx, ter):
     flags = 0
     tipo = c['tipo']
     comps = {'base': BASE[tipo], 'relieve': 0, 'dominancia': 0, 'espacio': 0,
-             'obstaculos': 0, 'acceso': 0, 'nombre': 4 if c['nombre'] else 0}
+             'obstaculos': 0, 'acceso': 0, 'nombre': 4 if c['nombre'] else 0,
+             'notable': 6 if c.get('notable') else 0}
     lat, lon = c['lat'], c['lon']
     v300 = rej.ventana(lat, lon, 300)
     if v300 is None:
@@ -415,6 +438,8 @@ def puntuar(c, rej, aeros_idx, ter):
         flags |= F_POCO_MAPEADO
 
     ent = ter.entorno(lat, lon)
+    if tipo == 'acantilado' and not c['nombre'] and not (ent and ent['agua'] >= 0.25):
+        return None
     if ent:
         comps['relieve'] = int(min(25, max(0, ent['relieve']) / 20))
         comps['dominancia'] = int(min(10, max(0, ent['dominancia']) / 10))
@@ -616,6 +641,6 @@ if __name__ == '__main__':
     if '--ensamblar' in sys.argv:
         ensamblar(salida, opcion('previo'), opcion('version', date.today().isoformat()))
         sys.exit(0)
-    umbral = int(opcion('umbral', '40'))
+    umbral = int(opcion('umbral', '45'))
     for p in [a for a in sys.argv[1:] if not a.startswith('--')] or PAISES:
         procesar(p, umbral, cache, salida)

@@ -23,9 +23,10 @@ jobs:
     timeout-minutes: 340
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
-        pais: [LU, CY, CH, IE, PT, FI, ES, DE, FR]
+        pais: [ES, FR, DE, IT, GB, PL, NO, SE, PT, CH, AT, NL, BE, IE, FI, DK, CZ, SK, HU, SI, HR, GR, RO, BG,
+               EE, LV, LT, IS, LU, CY, MT, LI, AD, MC, AL, BA, ME, MK, RS, XK]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
