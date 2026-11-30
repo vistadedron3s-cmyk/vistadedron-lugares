@@ -18,6 +18,7 @@ import numpy as np
 import osmium
 from PIL import Image
 from shapely.geometry import Point, shape
+from shapely.ops import unary_union
 from shapely.prepared import prep
 
 UA = 'DroneApp-pipeline/1.0'
@@ -55,7 +56,7 @@ AEROS = ('aerodrome', 'airstrip', 'heliport', 'helipad')
 MILITAR = ('base', 'airfield', 'range', 'danger_area', 'barracks', 'naval_base')
 
 
-def bajar(url, ruta, intentos=5):
+def bajar(url, ruta, intentos=8):
     os.makedirs(os.path.dirname(ruta), exist_ok=True)
     for i in range(intentos):
         try:
@@ -70,7 +71,7 @@ def bajar(url, ruta, intentos=5):
             return True
         except Exception as e:
             print(f'    reintento {i + 1} {url}: {e}', flush=True)
-            time.sleep(5 * (i + 1))
+            time.sleep(min(120, 10 * 2 ** i))
     return False
 
 
@@ -454,16 +455,16 @@ def fronteras(pais, cache):
         bajar(NE_URL, ruta)
     with open(ruta, encoding='utf-8') as f:
         ne = json.load(f)
-    propio, otros = None, []
+    propios, otros = [], []
     for feat in ne['features']:
         g = shape(feat['geometry'])
         if feat['properties'].get('ISO_A2_EH') == pais:
-            propio = g
+            propios.append(g)
         else:
             otros.append(g)
-    if propio is None:
+    if not propios:
         raise SystemExit(f'{pais} no está en Natural Earth')
-    return propio, otros
+    return unary_union(propios), otros
 
 
 def procesar_extracto(pais, url, geo, cache):
