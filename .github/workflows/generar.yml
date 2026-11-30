@@ -40,7 +40,14 @@ jobs:
       - name: Generar ${{ matrix.pais }}
         env:
           BORRAR_PBF: '1'
-        run: python generar_candidatos.py --cache=cache --salida=salida ${{ matrix.pais }}
+        run: |
+          for intento in 1 2 3; do
+            python generar_candidatos.py --cache=cache --salida=salida ${{ matrix.pais }} && exit 0
+            echo "::warning::${{ matrix.pais }}: intento $intento fallido, se reintenta"
+            rm -f cache/pbf/*.tmp
+            sleep 120
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: pais-${{ matrix.pais }}
