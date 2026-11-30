@@ -1,0 +1,620 @@
+"""Genera los candidatos de "Descubrir lugares" a partir de extractos OSM (Geofabrik) y teselas de elevación Terrarium (AWS Open Data).
+
+  python generar_candidatos.py [--cache=DIR] [--salida=DIR] [--umbral=40] ES CH ...
+  python generar_candidatos.py --ensamblar --salida=DIR [--previo=DIR] [--version=TAG]
+"""
+import json
+import math
+import os
+import shutil
+import sys
+import time
+import urllib.request
+from collections import OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
+
+import numpy as np
+import osmium
+from PIL import Image
+from shapely.geometry import Point, shape
+from shapely.prepared import prep
+
+UA = 'DroneApp-pipeline/1.0'
+GEOFABRIK = 'https://download.geofabrik.de'
+NE_URL = 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_0_countries.geojson'
+PAISES = ['LU', 'CY', 'CH', 'IE', 'PT', 'FI', 'ES', 'DE', 'FR']
+ULTRAMAR_FR = {'guadeloupe', 'guyane', 'martinique', 'mayotte', 'reunion'}
+TESELA = 0.5
+
+TIPOS = ['mirador', 'cumbre', 'playa', 'cascada', 'lago', 'embalse', 'cabo',
+         'faro', 'castillo', 'duna', 'arco', 'glaciar', 'volcan']
+BASE = {'mirador': 30, 'cumbre': 28, 'playa': 22, 'cascada': 26, 'lago': 22,
+        'embalse': 20, 'cabo': 28, 'faro': 22, 'castillo': 20, 'duna': 22,
+        'arco': 26, 'glaciar': 24, 'volcan': 28}
+CON_AGUA = {'playa', 'cascada', 'lago', 'embalse', 'cabo', 'faro'}
+CON_GENTE = {'playa', 'castillo', 'cascada'}
+MONTANA = {'cumbre', 'glaciar', 'volcan'}
+CAMPOS = ['lat', 'lon', 'tipos', 'idoneidad', 'nombre', 'ele', 'relieve', 'flags',
+          'confianza', 'componentes', 'edificios300m', 'aeroKm']
+COMPONENTES = ['base', 'relieve', 'dominancia', 'espacio', 'obstaculos', 'acceso', 'nombre']
+
+F_TENDIDO, F_CARRETERA, F_TREN, F_AERO, F_SENSIBLE, F_URBANO, F_AGUA, \
+    F_GENTE, F_MONTANA, F_FRONTERA, F_SIN_ACCESO, F_POCO_MAPEADO = \
+    [1 << i for i in range(12)]
+
+D = 0.0025
+B_TENDIDO, B_CARRETERA, B_TREN, B_ACCESO, B_SENSIBLE, B_AERO = [1 << i for i in range(6)]
+
+CARRETERAS = {'motorway', 'trunk', 'primary', 'secondary', 'motorway_link',
+              'trunk_link', 'primary_link'}
+ACCESOS = {'track', 'path', 'footway', 'bridleway', 'unclassified', 'tertiary',
+           'residential', 'service', 'living_street', 'steps'}
+TRENES = {'rail', 'light_rail', 'narrow_gauge', 'subway', 'tram'}
+AEROS = ('aerodrome', 'airstrip', 'heliport', 'helipad')
+MILITAR = ('base', 'airfield', 'range', 'danger_area', 'barracks', 'naval_base')
+
+
+def bajar(url, ruta, intentos=5):
+    os.makedirs(os.path.dirname(ruta), exist_ok=True)
+    for i in range(intentos):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=120) as r, open(ruta + '.tmp', 'wb') as f:
+                while True:
+                    trozo = r.read(1 << 20)
+                    if not trozo:
+                        break
+                    f.write(trozo)
+            os.replace(ruta + '.tmp', ruta)
+            return True
+        except Exception as e:
+            print(f'    reintento {i + 1} {url}: {e}', flush=True)
+            time.sleep(5 * (i + 1))
+    return False
+
+
+def extractos(pais, cache):
+    ruta = os.path.join(cache, 'geofabrik_index.json')
+    if not os.path.exists(ruta):
+        bajar(f'{GEOFABRIK}/index-v1-nogeom.json', ruta)
+    with open(ruta, encoding='utf-8') as f:
+        idx = json.load(f)['features']
+    por_id = {x['properties']['id']: x['properties'] for x in idx}
+
+    def hijos(padre, excluir=()):
+        return [p['urls']['pbf'] for p in por_id.values()
+                if p.get('parent') == padre and p['id'] not in excluir]
+
+    lista = {
+        'ES': hijos('spain') + [por_id['canary-islands']['urls']['pbf']],
+        'DE': hijos('germany'),
+        'FR': hijos('france', ULTRAMAR_FR),
+        'PT': [por_id['portugal']['urls']['pbf'], por_id['azores']['urls']['pbf']],
+        'CH': [por_id['switzerland']['urls']['pbf']],
+        'LU': [por_id['luxembourg']['urls']['pbf']],
+        'FI': [por_id['finland']['urls']['pbf']],
+        'IE': [por_id['ireland-and-northern-ireland']['urls']['pbf']],
+        'CY': [por_id['cyprus']['urls']['pbf']],
+    }[pais]
+    if not lista:
+        raise SystemExit(f'Sin extractos para {pais}')
+    return lista
+
+
+def tipo_de(tags):
+    t = tags.get
+    if t('tourism') == 'viewpoint':
+        return 'mirador'
+    if t('natural') == 'peak' and t('name'):
+        return 'cumbre'
+    if t('natural') == 'volcano':
+        return 'volcan'
+    if t('natural') == 'beach':
+        return 'playa'
+    if t('waterway') == 'waterfall' or t('natural') == 'waterfall':
+        return 'cascada'
+    if t('natural') == 'cape':
+        return 'cabo'
+    if t('man_made') == 'lighthouse':
+        return 'faro'
+    if t('historic') == 'castle' and t('name'):
+        return 'castillo'
+    if t('natural') == 'dune':
+        return 'duna'
+    if t('natural') == 'arch':
+        return 'arco'
+    if t('natural') == 'glacier' and t('name'):
+        return 'glaciar'
+    agua = t('water')
+    if t('name') and (agua in ('lake', 'reservoir') or
+                      (t('natural') == 'water' and t('landuse') == 'reservoir')):
+        return 'embalse' if agua == 'reservoir' or t('landuse') == 'reservoir' else 'lago'
+    return None
+
+
+class Rejilla:
+    def __init__(self, s, w, n, e):
+        self.lat0, self.lon0 = s, w
+        self.h = int((n - s) / D) + 2
+        self.w = int((e - w) / D) + 2
+        self.edif = np.zeros((self.h, self.w), dtype=np.uint16)
+        self.bits = np.zeros((self.h, self.w), dtype=np.uint8)
+
+    def celda(self, lat, lon):
+        i = int((lat - self.lat0) / D)
+        j = int((lon - self.lon0) / D)
+        if 0 <= i < self.h and 0 <= j < self.w:
+            return i, j
+        return None
+
+    def marcar(self, lat, lon, bit):
+        c = self.celda(lat, lon)
+        if c:
+            self.bits[c] |= bit
+
+    def linea(self, coords, bit):
+        for (la1, lo1), (la2, lo2) in zip(coords, coords[1:]):
+            pasos = max(1, int(max(abs(la2 - la1), abs(lo2 - lo1)) / (D / 2)))
+            if pasos > 4000:
+                continue
+            for k in range(pasos + 1):
+                f = k / pasos
+                self.marcar(la1 + (la2 - la1) * f, lo1 + (lo2 - lo1) * f, bit)
+
+    def caja(self, s, w, n, e, bit):
+        if (n - s) > 0.05 or (e - w) > 0.07:
+            return
+        a, b = self.celda(s, w), self.celda(n, e)
+        if a is None or b is None:
+            return
+        self.bits[a[0]:b[0] + 1, a[1]:b[1] + 1] |= bit
+
+    def ventana(self, lat, lon, radio_m):
+        c = self.celda(lat, lon)
+        if not c:
+            return None
+        ri = max(1, int(round(radio_m / (111320 * D))))
+        rj = max(1, int(round(radio_m / (111320 * max(0.2, math.cos(math.radians(lat))) * D))))
+        i, j = c
+        return (slice(max(0, i - ri), i + ri + 1), slice(max(0, j - rj), j + rj + 1))
+
+
+def _cand(tipo, tags, lat, lon):
+    nombre = tags.get('name') or ''
+    ele = tags.get('ele')
+    try:
+        ele = float(ele.replace(',', '.').split()[0]) if ele else None
+    except ValueError:
+        ele = None
+    return {'tipo': tipo, 'nombre': nombre[:80], 'lat': lat, 'lon': lon, 'ele': ele}
+
+
+def leer_extracto(ruta):
+    b = osmium.io.Reader(ruta, osmium.osm.osm_entity_bits.NOTHING).header().box()
+    rej = Rejilla(b.bottom_left.lat, b.bottom_left.lon, b.top_right.lat, b.top_right.lon)
+    candidatos, aeros = [], []
+    filtro = osmium.filter.KeyFilter(
+        'tourism', 'natural', 'waterway', 'man_made', 'historic', 'water',
+        'landuse', 'building', 'power', 'highway', 'railway', 'aeroway',
+        'military', 'amenity')
+    fp = (osmium.FileProcessor(ruta, osmium.osm.NODE | osmium.osm.WAY)
+          .with_locations('flex_mem')
+          .with_filter(filtro))
+    for obj in fp:
+        tags = obj.tags
+        if obj.is_node():
+            if not obj.location.valid():
+                continue
+            lat, lon = obj.location.lat, obj.location.lon
+            tipo = tipo_de(tags)
+            if tipo:
+                candidatos.append(_cand(tipo, tags, lat, lon))
+            if tags.get('aeroway') in AEROS:
+                aeros.append((lat, lon))
+            if tags.get('amenity') == 'parking':
+                rej.marcar(lat, lon, B_ACCESO)
+            if tags.get('amenity') == 'prison' or tags.get('landuse') == 'military':
+                rej.marcar(lat, lon, B_SENSIBLE)
+            continue
+        try:
+            coords = [(nd.location.lat, nd.location.lon) for nd in obj.nodes]
+        except osmium.InvalidLocationError:
+            continue
+        if not coords:
+            continue
+        if 'building' in tags:
+            c = rej.celda(*coords[0])
+            if c and rej.edif[c] < 65000:
+                rej.edif[c] += 1
+        if tags.get('power') in ('line', 'minor_line', 'cable') and tags.get('location') != 'underground':
+            rej.linea(coords, B_TENDIDO)
+        hw = tags.get('highway')
+        if hw in CARRETERAS:
+            rej.linea(coords, B_CARRETERA | B_ACCESO)
+        elif hw in ACCESOS:
+            rej.linea(coords, B_ACCESO)
+        if tags.get('railway') in TRENES:
+            rej.linea(coords, B_TREN)
+        lats = [c[0] for c in coords]
+        lons = [c[1] for c in coords]
+        if (tags.get('landuse') == 'military' or tags.get('amenity') == 'prison'
+                or tags.get('military') in MILITAR):
+            rej.caja(min(lats), min(lons), max(lats), max(lons), B_SENSIBLE)
+        la, lo = sum(lats) / len(lats), sum(lons) / len(lons)
+        if tags.get('amenity') == 'parking':
+            rej.marcar(la, lo, B_ACCESO)
+        if tags.get('aeroway') in AEROS:
+            aeros.append((la, lo))
+        tipo = tipo_de(tags)
+        if not tipo:
+            continue
+        if tipo in ('lago', 'embalse'):
+            diag = math.hypot((max(lats) - min(lats)) * 111320,
+                              (max(lons) - min(lons)) * 111320 * math.cos(math.radians(la)))
+            if diag < 200:
+                continue
+            la, lo = min(coords, key=lambda c: (c[0] - la) ** 2 + (c[1] - lo) ** 2)
+        candidatos.append(_cand(tipo, tags, la, lo))
+    return rej, candidatos, aeros
+
+
+class Terreno:
+    Z = 11
+
+    def __init__(self, cache):
+        self.dir = os.path.join(cache, 'terrain', str(self.Z))
+        self.lru = OrderedDict()
+
+    def _xy(self, lat, lon):
+        n = 2 ** self.Z
+        x = (lon + 180) / 360 * n
+        y = (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n
+        return x, y
+
+    def _ruta(self, x, y):
+        return os.path.join(self.dir, str(x), f'{y}.png')
+
+    def descargar(self, puntos):
+        faltan = set()
+        for lat, lon in puntos:
+            for dla, dlo in ((0, 0), (0.01, 0.013), (-0.01, -0.013), (0.01, -0.013), (-0.01, 0.013)):
+                x, y = self._xy(lat + dla, lon + dlo)
+                t = (int(x), int(y))
+                if not os.path.exists(self._ruta(*t)):
+                    faltan.add(t)
+        print(f'    teselas de elevación a descargar: {len(faltan)}', flush=True)
+
+        def una(t):
+            bajar(f'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{self.Z}/{t[0]}/{t[1]}.png',
+                  self._ruta(*t), intentos=3)
+
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(una, sorted(faltan)))
+
+    def _tesela(self, t):
+        if t in self.lru:
+            self.lru.move_to_end(t)
+            return self.lru[t]
+        ruta = self._ruta(*t)
+        arr = None
+        if os.path.exists(ruta):
+            try:
+                img = np.asarray(Image.open(ruta).convert('RGB'), dtype=np.float32)
+                arr = (img[:, :, 0] * 256 + img[:, :, 1] + img[:, :, 2] / 256 - 32768).astype(np.int16)
+            except Exception:
+                arr = None
+        self.lru[t] = arr
+        if len(self.lru) > 1500:
+            self.lru.popitem(last=False)
+        return arr
+
+    def altura(self, lat, lon):
+        x, y = self._xy(lat, lon)
+        arr = self._tesela((int(x), int(y)))
+        if arr is None:
+            return None
+        return float(arr[min(255, int((y - int(y)) * 256)), min(255, int((x - int(x)) * 256))])
+
+    def entorno(self, lat, lon):
+        centro = self.altura(lat, lon)
+        if centro is None:
+            return None
+        muestras = []
+        cl = max(0.2, math.cos(math.radians(lat)))
+        for dist in (200, 400, 600, 800, 1000):
+            for k in range(8):
+                ang = k * math.pi / 4
+                h = self.altura(lat + dist * math.cos(ang) / 111320,
+                                lon + dist * math.sin(ang) / (111320 * cl))
+                if h is not None:
+                    muestras.append(h)
+        if len(muestras) < 20:
+            return None
+        todas = muestras + [centro]
+        return {
+            'ele': centro,
+            'relieve': max(todas) - min(todas),
+            'dominancia': centro - sum(muestras) / len(muestras),
+            'agua': sum(1 for h in muestras if h < 1) / len(muestras),
+        }
+
+
+class IndicePuntos:
+    def __init__(self, puntos):
+        self.cubos = defaultdict(list)
+        for la, lo in puntos:
+            self.cubos[(int(la * 10), int(lo * 10))].append((la, lo))
+
+    def mas_cercano(self, lat, lon):
+        best = None
+        bi, bj = int(lat * 10), int(lon * 10)
+        cl = math.cos(math.radians(lat))
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                for la, lo in self.cubos.get((bi + di, bj + dj), ()):
+                    d = math.hypot((la - lat) * 111.32, (lo - lon) * 111.32 * cl)
+                    if best is None or d < best:
+                        best = d
+        return best
+
+
+def _or(arr):
+    return int(np.bitwise_or.reduce(arr.ravel())) if arr.size else 0
+
+
+def puntuar(c, rej, aeros_idx, ter):
+    flags = 0
+    tipo = c['tipo']
+    comps = {'base': BASE[tipo], 'relieve': 0, 'dominancia': 0, 'espacio': 0,
+             'obstaculos': 0, 'acceso': 0, 'nombre': 4 if c['nombre'] else 0}
+    lat, lon = c['lat'], c['lon']
+    v300 = rej.ventana(lat, lon, 300)
+    if v300 is None:
+        return None
+    n_edif = int(rej.edif[v300].sum())
+    bits150 = _or(rej.bits[rej.ventana(lat, lon, 150)])
+    bits500 = _or(rej.bits[rej.ventana(lat, lon, 500)])
+    bits1k = _or(rej.bits[rej.ventana(lat, lon, 1000)])
+    v5k = rej.ventana(lat, lon, 5000)
+
+    if n_edif == 0:
+        comps['espacio'] = 15
+    elif n_edif <= 5:
+        comps['espacio'] = 8
+    elif n_edif > 20:
+        comps['espacio'] = -20
+        flags |= F_URBANO
+
+    obst = 0
+    if bits150 & B_TENDIDO:
+        obst -= 15
+        flags |= F_TENDIDO
+    if bits150 & B_CARRETERA:
+        obst -= 5
+        flags |= F_CARRETERA
+    if bits150 & B_TREN:
+        obst -= 8
+        flags |= F_TREN
+    if bits1k & B_SENSIBLE:
+        obst -= 10
+        flags |= F_SENSIBLE
+    comps['obstaculos'] = obst
+
+    if bits500 & B_ACCESO:
+        comps['acceso'] = 8
+    else:
+        flags |= F_SIN_ACCESO
+
+    aero_km = aeros_idx.mas_cercano(lat, lon)
+    if aero_km is not None and aero_km < 3:
+        flags |= F_AERO
+
+    if int(rej.edif[v5k].sum()) == 0 and not (_or(rej.bits[v5k]) & B_ACCESO):
+        flags |= F_POCO_MAPEADO
+
+    ent = ter.entorno(lat, lon)
+    if ent:
+        comps['relieve'] = int(min(25, max(0, ent['relieve']) / 20))
+        comps['dominancia'] = int(min(10, max(0, ent['dominancia']) / 10))
+        if ent['agua'] >= 0.25:
+            flags |= F_AGUA
+        if ent['relieve'] > 400:
+            flags |= F_MONTANA
+    if tipo in CON_AGUA:
+        flags |= F_AGUA
+    if tipo in CON_GENTE or (tipo == 'mirador' and bits500 & B_ACCESO and n_edif > 0):
+        flags |= F_GENTE
+    if tipo in MONTANA:
+        flags |= F_MONTANA
+
+    if ent and not (flags & F_POCO_MAPEADO):
+        conf = 'A'
+    elif ent or not (flags & F_POCO_MAPEADO):
+        conf = 'B'
+    else:
+        conf = 'C'
+    ele = c['ele'] if c['ele'] is not None else (ent['ele'] if ent else None)
+    return {
+        **c,
+        'score': int(max(0, min(100, sum(comps.values())))),
+        'comps': [comps[k] for k in COMPONENTES],
+        'flags': flags,
+        'conf': conf,
+        'ele': None if ele is None else int(round(ele)),
+        'relieve': None if not ent else int(round(ent['relieve'])),
+        'edif': n_edif,
+        'aero': None if aero_km is None else round(aero_km, 1),
+    }
+
+
+def fronteras(pais, cache):
+    ruta = os.path.join(cache, 'ne_10m_admin_0_countries.geojson')
+    if not os.path.exists(ruta):
+        bajar(NE_URL, ruta)
+    with open(ruta, encoding='utf-8') as f:
+        ne = json.load(f)
+    propio, otros = None, []
+    for feat in ne['features']:
+        g = shape(feat['geometry'])
+        if feat['properties'].get('ISO_A2_EH') == pais:
+            propio = g
+        else:
+            otros.append(g)
+    if propio is None:
+        raise SystemExit(f'{pais} no está en Natural Earth')
+    return propio, otros
+
+
+def procesar_extracto(pais, url, geo, cache):
+    nombre = url.rsplit('/', 1)[-1].replace('-latest.osm.pbf', '')
+    parcial = os.path.join(cache, 'parciales', f'{pais}_{nombre}.json')
+    if os.path.exists(parcial):
+        with open(parcial, encoding='utf-8') as f:
+            return json.load(f)
+    _, cerca, otros_cerca = geo
+    ruta = os.path.join(cache, 'pbf', f'{nombre}.osm.pbf')
+    t0 = time.time()
+    if not os.path.exists(ruta) and not bajar(url, ruta):
+        raise SystemExit(f'No se pudo descargar {url}')
+    print(f'  {nombre}: descargado ({os.path.getsize(ruta) >> 20} MB, {time.time() - t0:.0f} s)', flush=True)
+    t0 = time.time()
+    rej, candidatos, aeros = leer_extracto(ruta)
+    print(f'  {nombre}: {len(candidatos)} candidatos leídos ({time.time() - t0:.0f} s)', flush=True)
+    dentro = []
+    for c in candidatos:
+        pt = Point(c['lon'], c['lat'])
+        if not cerca.contains(pt) or any(o.contains(pt) for o in otros_cerca):
+            continue
+        borde = pt.buffer(0.02)
+        c['frontera'] = any(o.intersects(borde) for o in otros_cerca)
+        dentro.append(c)
+
+    ter = Terreno(cache)
+    ter.descargar([(c['lat'], c['lon']) for c in dentro])
+    aeros_idx = IndicePuntos(aeros)
+    dentro.sort(key=lambda c: (int(c['lat'] * 20), int(c['lon'] * 20)))
+    puntuados = []
+    for c in dentro:
+        p = puntuar(c, rej, aeros_idx, ter)
+        if p is None:
+            continue
+        if c.get('frontera'):
+            p['flags'] |= F_FRONTERA
+        puntuados.append(p)
+    del rej
+    print(f'  {nombre}: {len(puntuados)} puntuados dentro de {pais}', flush=True)
+    os.makedirs(os.path.dirname(parcial), exist_ok=True)
+    with open(parcial, 'w', encoding='utf-8') as f:
+        json.dump(puntuados, f, ensure_ascii=False)
+    if os.environ.get('BORRAR_PBF') == '1':
+        os.remove(ruta)
+    return puntuados
+
+
+def clave_tesela(lat, lon):
+    return f'{math.floor(lat / TESELA)}_{math.floor(lon / TESELA)}'
+
+
+def procesar(pais, umbral, cache, salida):
+    print(f'== {pais} ==', flush=True)
+    propio, otros = fronteras(pais, cache)
+    cerca = prep(propio.buffer(0.03))
+    zona = propio.buffer(0.5)
+    otros_cerca = [prep(g) for g in otros if g.intersects(zona)]
+    puntuados = []
+    for url in extractos(pais, cache):
+        puntuados.extend(procesar_extracto(pais, url, (propio, cerca, otros_cerca), cache))
+
+    celdas = {}
+    for p in sorted(puntuados, key=lambda p: -p['score']):
+        k = (int(p['lat'] / 0.003), int(p['lon'] / 0.004))
+        if k in celdas:
+            ya = celdas[k]
+            if p['tipo'] not in ya['tipos']:
+                ya['tipos'].append(p['tipo'])
+            if not ya['nombre'] and p['nombre']:
+                ya['nombre'] = p['nombre']
+            continue
+        p['tipos'] = [p['tipo']]
+        celdas[k] = p
+    finales = sorted((p for p in celdas.values() if p['score'] >= umbral), key=lambda p: -p['score'])
+
+    hoy = date.today().isoformat()
+    teselas = defaultdict(list)
+    for p in finales:
+        teselas[clave_tesela(p['lat'], p['lon'])].append([
+            round(p['lat'], 5), round(p['lon'], 5),
+            [TIPOS.index(t) for t in p['tipos']],
+            p['score'], p['nombre'], p['ele'], p['relieve'], p['flags'],
+            p['conf'], p['comps'], p['edif'], p['aero'],
+        ])
+    dir_pais = os.path.join(salida, pais)
+    os.makedirs(dir_pais, exist_ok=True)
+    for k, filas in teselas.items():
+        with open(os.path.join(dir_pais, f'{k}.json'), 'w', encoding='utf-8') as f:
+            json.dump({'v': 1, 'pais': pais, 'c': filas}, f, ensure_ascii=False, separators=(',', ':'))
+    lats = [p['lat'] for p in finales]
+    lons = [p['lon'] for p in finales]
+    meta = {
+        'pais': pais, 'n': len(finales), 'generado': hoy, 'umbral': umbral,
+        'bbox': [round(min(lats), 4), round(min(lons), 4), round(max(lats), 4), round(max(lons), 4)] if finales else None,
+        'teselas': sorted(teselas),
+    }
+    with open(os.path.join(dir_pais, 'meta.json'), 'w', encoding='utf-8') as f:
+        json.dump(meta, f, ensure_ascii=False)
+    tam = sum(os.path.getsize(os.path.join(dir_pais, x)) for x in os.listdir(dir_pais))
+    print(f'  {pais}: {len(finales)} lugares en {len(teselas)} teselas, {tam / 1024:.0f} KB', flush=True)
+
+
+def ensamblar(salida, previo, version):
+    paises = {}
+    for pais in PAISES:
+        meta_nueva = os.path.join(salida, pais, 'meta.json')
+        meta_prev = os.path.join(previo, pais, 'meta.json') if previo else None
+        if not os.path.exists(meta_nueva) and meta_prev and os.path.exists(meta_prev):
+            shutil.copytree(os.path.join(previo, pais), os.path.join(salida, pais), dirs_exist_ok=True)
+            print(f'{pais}: se conserva la versión anterior', flush=True)
+        if os.path.exists(meta_nueva):
+            with open(meta_nueva, encoding='utf-8') as f:
+                paises[pais] = json.load(f)
+    indice = {
+        'v': 1,
+        'version': version,
+        'publicado': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'tesela': TESELA,
+        'tipos': TIPOS,
+        'campos': CAMPOS,
+        'componentes': COMPONENTES,
+        'paises': paises,
+        'fuentes': [
+            '© OpenStreetMap contributors (ODbL 1.0), extractos de Geofabrik',
+            'Elevación: Mapzen Terrain Tiles en AWS Open Data (SRTM, GMTED, ETOPO1, EU-DEM © Copernicus y otras fuentes)',
+            'Fronteras: Natural Earth (dominio público)',
+        ],
+        'licenciaDatos': 'ODbL 1.0 (base de datos derivada de OpenStreetMap)',
+    }
+    with open(os.path.join(salida, 'indice.json'), 'w', encoding='utf-8') as f:
+        json.dump(indice, f, ensure_ascii=False, separators=(',', ':'))
+    with open(os.path.join(salida, '.nojekyll'), 'w') as f:
+        f.write('')
+    print(json.dumps({p: m['n'] for p, m in paises.items()}), flush=True)
+
+
+def opcion(nombre, defecto=None):
+    for a in sys.argv[1:]:
+        if a.startswith(f'--{nombre}='):
+            return a.split('=', 1)[1]
+    return defecto
+
+
+if __name__ == '__main__':
+    aqui = os.path.dirname(os.path.abspath(__file__))
+    cache = opcion('cache', os.path.join(aqui, 'cache'))
+    salida = opcion('salida', os.path.join(aqui, 'salida'))
+    if '--ensamblar' in sys.argv:
+        ensamblar(salida, opcion('previo'), opcion('version', date.today().isoformat()))
+        sys.exit(0)
+    umbral = int(opcion('umbral', '40'))
+    for p in [a for a in sys.argv[1:] if not a.startswith('--')] or PAISES:
+        procesar(p, umbral, cache, salida)

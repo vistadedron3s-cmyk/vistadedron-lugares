@@ -1,0 +1,95 @@
+name: Generar lugares
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 2 * *'
+  push:
+    branches: [main]
+    paths:
+      - generar_candidatos.py
+      - .github/workflows/generar.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: generar-lugares
+  cancel-in-progress: false
+
+jobs:
+  generar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        pais: [LU, CY, CH, IE, PT, FI, ES, DE, FR]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install osmium numpy shapely pillow
+      - uses: actions/cache@v4
+        with:
+          path: cache/terrain
+          key: terreno-${{ matrix.pais }}-v1
+      - name: Generar ${{ matrix.pais }}
+        env:
+          BORRAR_PBF: '1'
+        run: python generar_candidatos.py --cache=cache --salida=salida ${{ matrix.pais }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pais-${{ matrix.pais }}
+          path: salida/
+          retention-days: 3
+
+  publicar:
+    needs: generar
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install osmium numpy shapely pillow
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pais-*
+          path: salida
+          merge-multiple: true
+      - name: Datos publicados anteriores
+        run: |
+          if git ls-remote --exit-code --heads origin datos; then
+            git fetch --depth=1 origin datos
+            git worktree add previo FETCH_HEAD
+          fi
+      - name: Versión
+        run: echo "TAG=datos-$(date -u +%Y%m%d)-${{ github.run_number }}" >> "$GITHUB_ENV"
+      - name: Ensamblar índice
+        run: python generar_candidatos.py --ensamblar --salida=salida --previo=previo --version="$TAG"
+      - name: Publicar rama datos y etiqueta
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REMOTO="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          cd salida
+          git init -q -b datos
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "Datos $TAG"
+          git tag "$TAG"
+          git push -q -f "$REMOTO" datos
+          git push -q "$REMOTO" "refs/tags/$TAG"
+          cd ..
+          git fetch -q --tags origin
+          for viejo in $(git tag -l 'datos-*' | sort -r | tail -n +4); do
+            git push -q "$REMOTO" ":refs/tags/$viejo" || true
+          done
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@datos/indice.json" || true
