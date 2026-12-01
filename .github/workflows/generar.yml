@@ -18,15 +18,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preparar:
+    runs-on: ubuntu-latest
+    outputs:
+      paises: ${{ steps.p.outputs.paises }}
+    steps:
+      - id: p
+        env:
+          MENSAJE: ${{ github.event.head_commit.message }}
+        run: |
+          TODOS='["ES","FR","DE","IT","GB","PL","NO","SE","PT","CH","AT","NL","BE","IE","FI","DK","CZ","SK","HU","SI","HR","GR","RO","BG","EE","LV","LT","IS","LU","CY","MT","LI","AD","MC","AL","BA","ME","MK","RS","XK"]'
+          SEL=$(python3 -c "import os,re,json;m=re.search(r'\[paises:\s*([A-Za-z, ]+)\]',os.environ.get('MENSAJE',''));print(json.dumps([x.strip().upper() for x in m.group(1).split(',') if x.strip()]) if m else '')")
+          echo "paises=${SEL:-$TODOS}" >> "$GITHUB_OUTPUT"
+
   generar:
+    needs: preparar
     runs-on: ubuntu-latest
     timeout-minutes: 340
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
-        pais: [ES, FR, DE, IT, GB, PL, NO, SE, PT, CH, AT, NL, BE, IE, FI, DK, CZ, SK, HU, SI, HR, GR, RO, BG,
-               EE, LV, LT, IS, LU, CY, MT, LI, AD, MC, AL, BA, ME, MK, RS, XK]
+        pais: ${{ fromJSON(needs.preparar.outputs.paises) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -3,12 +3,16 @@
   python generar_candidatos.py [--cache=DIR] [--salida=DIR] [--umbral=40] ES CH ...
   python generar_candidatos.py --ensamblar --salida=DIR [--previo=DIR] [--version=TAG]
 """
+import html
 import json
 import math
 import os
 import shutil
 import sys
+import re
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +26,9 @@ from shapely.ops import unary_union
 from shapely.prepared import prep
 
 UA = 'DroneApp-pipeline/1.0'
+UA_WIKI = 'DroneApp-lugares/1.0 (https://github.com/vistadedron3s-cmyk/vistadedron-lugares)'
+ESPEJO = 'https://download.openstreetmap.fr/extracts/'
+TROCEAR = {'france', 'germany'}
 GEOFABRIK = 'https://download.geofabrik.de'
 NE_URL = 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_0_countries.geojson'
 GEOFABRIK_IDS = {
@@ -51,7 +58,7 @@ CON_AGUA = {'playa', 'cascada', 'lago', 'embalse', 'cabo', 'faro'}
 CON_GENTE = {'playa', 'castillo', 'cascada', 'ruinas'}
 MONTANA = {'cumbre', 'glaciar', 'volcan', 'puerto', 'garganta'}
 CAMPOS = ['lat', 'lon', 'tipos', 'idoneidad', 'nombre', 'ele', 'relieve', 'flags',
-          'confianza', 'componentes', 'edificios300m', 'aeroKm']
+          'confianza', 'componentes', 'edificios300m', 'aeroKm', 'foto']
 COMPONENTES = ['base', 'relieve', 'dominancia', 'espacio', 'obstaculos', 'acceso', 'nombre', 'notable']
 
 F_TENDIDO, F_CARRETERA, F_TREN, F_AERO, F_SENSIBLE, F_URBANO, F_AGUA, \
@@ -70,22 +77,34 @@ AEROS = ('aerodrome', 'airstrip', 'heliport', 'helipad')
 MILITAR = ('base', 'airfield', 'range', 'danger_area', 'barracks', 'naval_base')
 
 
-def bajar(url, ruta, intentos=8):
+def bajar(url, ruta, intentos=6):
     os.makedirs(os.path.dirname(ruta), exist_ok=True)
-    for i in range(intentos):
-        try:
-            req = urllib.request.Request(url, headers={'User-Agent': UA})
-            with urllib.request.urlopen(req, timeout=120) as r, open(ruta + '.tmp', 'wb') as f:
-                while True:
-                    trozo = r.read(1 << 20)
-                    if not trozo:
-                        break
-                    f.write(trozo)
-            os.replace(ruta + '.tmp', ruta)
-            return True
-        except Exception as e:
-            print(f'    reintento {i + 1} {url}: {e}', flush=True)
-            time.sleep(min(120, 10 * 2 ** i))
+    candidatas = [url]
+    if url.startswith(GEOFABRIK + '/') and url.endswith('.osm.pbf'):
+        resto = url[len(GEOFABRIK) + 1:]
+        candidatas += [ESPEJO + resto, ESPEJO + resto.replace('-', '_').replace('_latest.osm.pbf', '-latest.osm.pbf')]
+    ultimo = None
+    for u in candidatas:
+        for i in range(intentos if u == url else 2):
+            try:
+                req = urllib.request.Request(u, headers={'User-Agent': UA})
+                with urllib.request.urlopen(req, timeout=120) as r, open(ruta + '.tmp', 'wb') as f:
+                    while True:
+                        trozo = r.read(1 << 20)
+                        if not trozo:
+                            break
+                        f.write(trozo)
+                os.replace(ruta + '.tmp', ruta)
+                if u != url:
+                    print(f'::warning::descargado desde el espejo: {u}', flush=True)
+                return True
+            except Exception as e:
+                ultimo = f'{u}: {e}'
+                print(f'    reintento {i + 1} {ultimo}', flush=True)
+                if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+                    break
+                time.sleep(min(120, 10 * 2 ** i))
+    print(f'::error::descarga fallida {ultimo}', flush=True)
     return False
 
 
@@ -98,7 +117,8 @@ def extractos(pais, cache):
     por_id = {x['properties']['id']: x['properties'] for x in idx}
 
     def expandir(i):
-        hijos = [k for k, v in por_id.items() if v.get('parent') == i and k not in EXCLUIR]
+        hijos = [k for k, v in por_id.items()
+                 if i in TROCEAR and v.get('parent') == i and k not in EXCLUIR]
         if not hijos:
             return [por_id[i]['urls']['pbf']]
         return [u for h in sorted(hijos) for u in expandir(h)]
@@ -202,8 +222,83 @@ def _cand(tipo, tags, lat, lon):
         ele = float(ele.replace(',', '.').split()[0]) if ele else None
     except ValueError:
         ele = None
-    notable = bool(tags.get('wikidata') or tags.get('wikipedia'))
-    return {'tipo': tipo, 'nombre': nombre[:80], 'lat': lat, 'lon': lon, 'ele': ele, 'notable': notable}
+    wikidata = (tags.get('wikidata') or '').split(';')[0].strip()
+    commons = (tags.get('wikimedia_commons') or '').split(';')[0].strip()
+    if not commons.startswith('File:'):
+        m = re.search(r'commons\.wikimedia\.org/wiki/(File:[^?#]+)', tags.get('image') or '')
+        commons = urllib.parse.unquote(m.group(1)) if m else ''
+    notable = bool(wikidata or tags.get('wikipedia'))
+    return {'tipo': tipo, 'nombre': nombre[:80], 'lat': lat, 'lon': lon, 'ele': ele, 'notable': notable,
+            'wikidata': wikidata if re.fullmatch(r'Q\d+', wikidata) else '',
+            'commons': _norm_archivo(commons) if commons else ''}
+
+
+def _norm_archivo(t):
+    t = t.split(':', 1)[1] if t.lower().startswith('file:') else t
+    t = t.replace('_', ' ').strip()
+    return t[:1].upper() + t[1:]
+
+
+def _api(url, params):
+    q = urllib.parse.urlencode(params)
+    for i in range(5):
+        try:
+            req = urllib.request.Request(f'{url}?{q}', headers={'User-Agent': UA_WIKI})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except Exception as e:
+            print(f'    reintento API {i + 1}: {e}', flush=True)
+            time.sleep(5 * (i + 1))
+    return None
+
+
+LICENCIA_LIBRE = re.compile(r'^(cc0|cc[ -]by|public domain|pd\b|pd-)', re.I)
+
+
+def anadir_fotos(finales):
+    por_qid = defaultdict(list)
+    for p in finales:
+        if not p.get('commons') and p.get('wikidata'):
+            por_qid[p['wikidata']].append(p)
+    qids = list(por_qid)
+    for i in range(0, len(qids), 50):
+        d = _api('https://www.wikidata.org/w/api.php', {
+            'action': 'wbgetentities', 'ids': '|'.join(qids[i:i + 50]),
+            'props': 'claims', 'format': 'json'})
+        time.sleep(0.3)
+        for q, ent in ((d or {}).get('entities') or {}).items():
+            try:
+                archivo = ent['claims']['P18'][0]['mainsnak']['datavalue']['value']
+            except (KeyError, IndexError, TypeError):
+                continue
+            for p in por_qid.get(q, []):
+                p['commons'] = _norm_archivo(archivo)
+    archivos = sorted({p['commons'] for p in finales if p.get('commons')})
+    info = {}
+    for i in range(0, len(archivos), 50):
+        d = _api('https://commons.wikimedia.org/w/api.php', {
+            'action': 'query', 'titles': '|'.join('File:' + a for a in archivos[i:i + 50]),
+            'prop': 'imageinfo', 'iiprop': 'extmetadata|mime',
+            'iiextmetadatafilter': 'Artist|LicenseShortName', 'format': 'json', 'formatversion': '2'})
+        time.sleep(0.3)
+        for pg in ((d or {}).get('query') or {}).get('pages', []):
+            ii = (pg.get('imageinfo') or [None])[0]
+            if not ii or ii.get('mime') not in ('image/jpeg', 'image/png', 'image/webp'):
+                continue
+            em = ii.get('extmetadata') or {}
+            lic = (em.get('LicenseShortName') or {}).get('value', '').strip()
+            if not LICENCIA_LIBRE.match(lic):
+                continue
+            autor = re.sub(r'<[^>]+>', '', (em.get('Artist') or {}).get('value', ''))
+            autor = re.sub(r'\s+', ' ', html.unescape(autor)).strip()
+            info[_norm_archivo(pg['title'])] = [autor[:60], lic[:30]]
+    con = 0
+    for p in finales:
+        a = p.get('commons')
+        p['foto'] = [a, *info[a]] if a in info else None
+        con += p['foto'] is not None
+    print(f'  fotos del lugar: {con} de {len(finales)}', flush=True)
+
 
 
 def leer_extracto(ruta):
@@ -561,10 +656,14 @@ def procesar(pais, umbral, cache, salida):
                 ya['tipos'].append(p['tipo'])
             if not ya['nombre'] and p['nombre']:
                 ya['nombre'] = p['nombre']
+            for k in ('wikidata', 'commons'):
+                if not ya.get(k) and p.get(k):
+                    ya[k] = p[k]
             continue
         p['tipos'] = [p['tipo']]
         celdas[k] = p
     finales = sorted((p for p in celdas.values() if p['score'] >= umbral), key=lambda p: -p['score'])
+    anadir_fotos(finales)
 
     hoy = date.today().isoformat()
     teselas = defaultdict(list)
@@ -573,7 +672,7 @@ def procesar(pais, umbral, cache, salida):
             round(p['lat'], 5), round(p['lon'], 5),
             [TIPOS.index(t) for t in p['tipos']],
             p['score'], p['nombre'], p['ele'], p['relieve'], p['flags'],
-            p['conf'], p['comps'], p['edif'], p['aero'],
+            p['conf'], p['comps'], p['edif'], p['aero'], p.get('foto'),
         ])
     dir_pais = os.path.join(salida, pais)
     os.makedirs(dir_pais, exist_ok=True)
@@ -617,6 +716,7 @@ def ensamblar(salida, previo, version):
             '© OpenStreetMap contributors (ODbL 1.0), extractos de Geofabrik',
             'Elevación: Mapzen Terrain Tiles en AWS Open Data (SRTM, GMTED, ETOPO1, EU-DEM © Copernicus y otras fuentes)',
             'Fronteras: Natural Earth (dominio público)',
+            'Fotos: Wikimedia Commons (solo licencias libres; autor y licencia en cada foto)',
         ],
         'licenciaDatos': 'ODbL 1.0 (base de datos derivada de OpenStreetMap)',
     }
@@ -643,4 +743,8 @@ if __name__ == '__main__':
         sys.exit(0)
     umbral = int(opcion('umbral', '45'))
     for p in [a for a in sys.argv[1:] if not a.startswith('--')] or PAISES:
-        procesar(p, umbral, cache, salida)
+        try:
+            procesar(p, umbral, cache, salida)
+        except BaseException as e:
+            print(f'::error::{p}: {e!r}', flush=True)
+            raise
